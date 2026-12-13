@@ -477,6 +477,7 @@ def get_gemini_client():
 
 
 async def call_gemini_json_with_retry(client, contents, schema, system_instruction, temperature=0.2, max_retries=3):
+    """Call Gemini with bounded retries for transient overload and per-minute throttling."""
     last_err = None
     for attempt in range(max_retries):
         try:
@@ -493,8 +494,16 @@ async def call_gemini_json_with_retry(client, contents, schema, system_instructi
         except Exception as e:
             last_err = e
             err_str = str(e)
-            if ("503" in err_str or "UNAVAILABLE" in err_str) and attempt < max_retries - 1:
-                await asyncio.sleep(2 * (attempt + 1))
+            upper_err = err_str.upper()
+            is_rate_limit = "429" in err_str or "RESOURCE_EXHAUSTED" in upper_err
+            is_overload = "503" in err_str or "UNAVAILABLE" in upper_err
+            # Retry one time after a minute for short-window rate limits. Daily/project
+            # quota exhaustion will still be returned clearly by the endpoint.
+            if is_rate_limit and attempt == 0 and max_retries > 1:
+                await asyncio.sleep(60)
+                continue
+            if is_overload and attempt < max_retries - 1:
+                await asyncio.sleep(3 * (attempt + 1))
                 continue
             raise
     raise last_err
@@ -642,10 +651,14 @@ async def analyze_study_course(
         raise
     except Exception as e:
         err_msg = str(e)
-        if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+        if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg.upper():
             raise HTTPException(
                 status_code=429,
-                detail="Gemini đang chạm giới hạn lượt gọi. Vui lòng đợi khoảng 1 phút rồi phân tích lại.",
+                detail=(
+                    "Gemini đã vượt hạn mức API của dự án. Máy chủ đã tự thử lại sau 60 giây nhưng vẫn bị từ chối. "
+                    "Hãy kiểm tra quota/rate limit của Gemini API key và gói thanh toán trong Google AI Studio, "
+                    "hoặc giảm số lượng tài liệu/phân tích thành từng phần."
+                ),
             )
         if "503" in err_msg or "UNAVAILABLE" in err_msg:
             raise HTTPException(
