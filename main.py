@@ -27,9 +27,9 @@ app.add_middleware(
 )
 
 MAX_FILES = 50
-# Gemini 4 Neon: default model for guided textbook analysis and quiz generation.
+# gemini-2.5-flash-lite: default model for guided textbook analysis and quiz generation.
 # Override with GEMINI_MODEL in the Render Environment if needed.
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-neon").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
 BASE_DIR = Path(__file__).resolve().parent
 LIBRARY_DIR = BASE_DIR / "library"
 
