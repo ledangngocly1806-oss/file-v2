@@ -1,0 +1,7 @@
+.env
+__pycache__/
+*.pyc
+
+# AI configuration contains the provider API key
+ai_config.json
+/var/data/
