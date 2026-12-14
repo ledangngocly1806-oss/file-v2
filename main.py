@@ -33,21 +33,21 @@ BASE_DIR = Path(__file__).resolve().parent
 LIBRARY_DIR = BASE_DIR / "library"
 CONFIG_PATH = Path(os.getenv("AI_CONFIG_PATH", str(BASE_DIR / "ai_config.json")))
 ADMIN_PIN = os.getenv("ADMIN_PIN", "1806")
-DEFAULT_AI_CONFIG = {"provider": "gemini", "model": "gemini-2.5-flash", "api_key": ""}
+DEFAULT_AI_CONFIG = {"provider": "openrouter", "model": "openrouter/auto", "api_key": ""}
 
 class AIUnlockInput(BaseModel):
     pin: str
 
 class AIConfigInput(BaseModel):
     pin: str
-    provider: str
-    model: str
+    provider: str = "openrouter"
+    model: str = "openrouter/auto"
     api_key: str = ""
 
 class AITestInput(BaseModel):
     pin: str
-    provider: str
-    model: str
+    provider: str = "openrouter"
+    model: str = "openrouter/auto"
     api_key: str = ""
 
 def read_ai_config():
@@ -75,6 +75,9 @@ def validate_ai_config(provider, model, api_key):
     api_key = (api_key or "").strip()
     if provider not in ("gemini", "openrouter"):
         raise HTTPException(status_code=400, detail="Nhà cung cấp AI không hợp lệ.")
+    # OpenRouter Auto tự chọn model phù hợp; người dùng chỉ cần cung cấp API Key.
+    if provider == "openrouter" and not model:
+        model = "openrouter/auto"
     if not model:
         raise HTTPException(status_code=400, detail="Vui lòng nhập Model ID.")
     if not api_key:
