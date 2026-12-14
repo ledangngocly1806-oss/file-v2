@@ -51,6 +51,16 @@ class AITestInput(BaseModel):
     api_key: str = ""
 
 def read_ai_config():
+    # Render Environment Variables take precedence over local config files.
+    # This keeps the API key available across restarts and redeploys without a Disk.
+    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    if openrouter_key:
+        return {
+            "provider": "openrouter",
+            "model": os.getenv("OPENROUTER_MODEL", "openrouter/auto").strip() or "openrouter/auto",
+            "api_key": openrouter_key,
+        }
+
     config = DEFAULT_AI_CONFIG.copy()
     try:
         if CONFIG_PATH.exists():
@@ -63,22 +73,21 @@ def read_ai_config():
         config["api_key"] = os.getenv("GEMINI_API_KEY", "").strip()
     return config
 
+
+def ai_config_key_source(config):
+    if config.get("provider") == "openrouter" and os.getenv("OPENROUTER_API_KEY", "").strip():
+        return "environment"
+    if config.get("provider") == "gemini" and os.getenv("GEMINI_API_KEY", "").strip():
+        return "environment"
+    if CONFIG_PATH.exists() and config.get("api_key"):
+        return "saved"
+    return "none"
+
 def save_ai_config(config):
-    """Persist AI settings and verify the file can be read back."""
-    try:
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".tmp")
-        tmp.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(CONFIG_PATH)
-        saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        if saved.get("provider") != config.get("provider") or saved.get("model") != config.get("model") or saved.get("api_key") != config.get("api_key"):
-            raise OSError("Cấu hình ghi xuống ổ đĩa nhưng kiểm tra đọc lại không khớp.")
-    except Exception as exc:
-        # Do not include configuration contents or API key in the error response.
-        raise HTTPException(
-            status_code=500,
-            detail=f"Không lưu được cấu hình AI tại {CONFIG_PATH}. Kiểm tra Persistent Disk và quyền ghi thư mục. Chi tiết: {type(exc).__name__}: {str(exc)[:250]}"
-        ) from exc
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".tmp")
+    tmp.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(CONFIG_PATH)
 
 def validate_ai_config(provider, model, api_key):
     provider = (provider or "").strip().lower()
@@ -439,23 +448,34 @@ def unlock_ai_settings(payload: AIUnlockInput):
         "provider": config.get("provider", "gemini"),
         "model": config.get("model", "gemini-2.5-flash"),
         "configured": bool(config.get("api_key")),
-        "key_source": "saved" if CONFIG_PATH.exists() and config.get("api_key") else ("environment" if os.getenv("GEMINI_API_KEY") and config.get("provider") == "gemini" else "none"),
+        "key_source": ai_config_key_source(config),
     }
 
 @app.get("/api/ai/config")
 def get_ai_config():
     config = read_ai_config()
-    return {"provider": config.get("provider", "gemini"), "model": config.get("model", "gemini-2.5-flash"), "configured": bool(config.get("api_key")), "key_source": "saved" if CONFIG_PATH.exists() and config.get("api_key") else ("environment" if os.getenv("GEMINI_API_KEY") and config.get("provider") == "gemini" else "none")}
+    return {"provider": config.get("provider", "openrouter"), "model": config.get("model", "openrouter/auto"), "configured": bool(config.get("api_key")), "key_source": ai_config_key_source(config)}
 
 @app.post("/api/ai/config")
 def update_ai_config(payload: AIConfigInput):
     if payload.pin != ADMIN_PIN:
         raise HTTPException(status_code=403, detail="Mã PIN không chính xác.")
+    # When configured in Render Environment, never write the secret to the
+    # ephemeral filesystem. The environment value is the persistent source.
+    env_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    if env_key:
+        config = {
+            "provider": "openrouter",
+            "model": os.getenv("OPENROUTER_MODEL", "openrouter/auto").strip() or "openrouter/auto",
+            "api_key": env_key,
+        }
+        return {"ok": True, "provider": config["provider"], "model": config["model"], "configured": True, "key_source": "environment"}
+
     current = read_ai_config()
     key = payload.api_key.strip() or (current.get("api_key", "") if current.get("provider") == payload.provider else "")
     config = validate_ai_config(payload.provider, payload.model, key)
     save_ai_config(config)
-    return {"ok": True, "provider": config["provider"], "model": config["model"], "configured": True, "message": "Đã ghi và xác minh cấu hình trên backend."}
+    return {"ok": True, "provider": config["provider"], "model": config["model"], "configured": True}
 
 @app.post("/api/ai/test")
 async def test_ai_config(payload: AITestInput):
