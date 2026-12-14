@@ -553,6 +553,9 @@ async def call_openrouter(config, contents):
             {"role": "user", "content": user_content},
         ],
         "temperature": 0.4,
+        # Explicit output cap prevents OpenRouter from reserving the model's
+        # full 65,536-token default when the account cannot cover it.
+        "max_tokens": 8192,
         "response_format": {"type": "json_object"},
     }
     headers = {"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json", "HTTP-Referer": "https://quiz-backend-2rrp.onrender.com", "X-Title": "Dang Ly Quiz Generator"}
