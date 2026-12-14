@@ -64,10 +64,21 @@ def read_ai_config():
     return config
 
 def save_ai_config(config):
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".tmp")
-    tmp.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(CONFIG_PATH)
+    """Persist AI settings and verify the file can be read back."""
+    try:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".tmp")
+        tmp.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(CONFIG_PATH)
+        saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if saved.get("provider") != config.get("provider") or saved.get("model") != config.get("model") or saved.get("api_key") != config.get("api_key"):
+            raise OSError("Cấu hình ghi xuống ổ đĩa nhưng kiểm tra đọc lại không khớp.")
+    except Exception as exc:
+        # Do not include configuration contents or API key in the error response.
+        raise HTTPException(
+            status_code=500,
+            detail=f"Không lưu được cấu hình AI tại {CONFIG_PATH}. Kiểm tra Persistent Disk và quyền ghi thư mục. Chi tiết: {type(exc).__name__}: {str(exc)[:250]}"
+        ) from exc
 
 def validate_ai_config(provider, model, api_key):
     provider = (provider or "").strip().lower()
@@ -444,7 +455,7 @@ def update_ai_config(payload: AIConfigInput):
     key = payload.api_key.strip() or (current.get("api_key", "") if current.get("provider") == payload.provider else "")
     config = validate_ai_config(payload.provider, payload.model, key)
     save_ai_config(config)
-    return {"ok": True, "provider": config["provider"], "model": config["model"], "configured": True}
+    return {"ok": True, "provider": config["provider"], "model": config["model"], "configured": True, "message": "Đã ghi và xác minh cấu hình trên backend."}
 
 @app.post("/api/ai/test")
 async def test_ai_config(payload: AITestInput):
