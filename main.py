@@ -11,6 +11,8 @@ from docx import Document
 from pptx import Presentation
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, UploadFile, HTTPException
+from pydantic import BaseModel
+import httpx
 from fastapi.middleware.cors import CORSMiddleware
 from google import genai
 from google.genai import types
@@ -27,11 +29,57 @@ app.add_middleware(
 )
 
 MAX_FILES = 50
-# gemini-4-hydrogen: default model for guided textbook analysis and quiz generation.
-# Override with GEMINI_MODEL in the Render Environment if needed.
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip()
 BASE_DIR = Path(__file__).resolve().parent
 LIBRARY_DIR = BASE_DIR / "library"
+CONFIG_PATH = Path(os.getenv("AI_CONFIG_PATH", str(BASE_DIR / "ai_config.json")))
+ADMIN_PIN = os.getenv("ADMIN_PIN", "1806")
+DEFAULT_AI_CONFIG = {"provider": "gemini", "model": "gemini-2.5-flash", "api_key": ""}
+
+class AIUnlockInput(BaseModel):
+    pin: str
+
+class AIConfigInput(BaseModel):
+    pin: str
+    provider: str
+    model: str
+    api_key: str = ""
+
+class AITestInput(BaseModel):
+    pin: str
+    provider: str
+    model: str
+    api_key: str = ""
+
+def read_ai_config():
+    config = DEFAULT_AI_CONFIG.copy()
+    try:
+        if CONFIG_PATH.exists():
+            saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                config.update({k: saved[k] for k in ("provider", "model", "api_key") if k in saved})
+    except Exception:
+        pass
+    if not config.get("api_key") and os.getenv("GEMINI_API_KEY") and config.get("provider") == "gemini":
+        config["api_key"] = os.getenv("GEMINI_API_KEY", "").strip()
+    return config
+
+def save_ai_config(config):
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".tmp")
+    tmp.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(CONFIG_PATH)
+
+def validate_ai_config(provider, model, api_key):
+    provider = (provider or "").strip().lower()
+    model = (model or "").strip()
+    api_key = (api_key or "").strip()
+    if provider not in ("gemini", "openrouter"):
+        raise HTTPException(status_code=400, detail="Nhà cung cấp AI không hợp lệ.")
+    if not model:
+        raise HTTPException(status_code=400, detail="Vui lòng nhập Model ID.")
+    if not api_key:
+        raise HTTPException(status_code=400, detail="Vui lòng nhập API Key.")
+    return {"provider": provider, "model": model, "api_key": api_key}
 
 SUBJECTS = [
     {
@@ -88,50 +136,8 @@ QUIZ_SCHEMA = {
     "required": ["questions"],
 }
 
-
-STUDY_SCHEMA = {
-    "type": "OBJECT",
-    "properties": {
-        "chapters": {
-            "type": "ARRAY",
-            "items": {
-                "type": "OBJECT",
-                "properties": {
-                    "title": {"type": "STRING"},
-                    "summary": {"type": "STRING"},
-                    "sections": {
-                        "type": "ARRAY",
-                        "items": {
-                            "type": "OBJECT",
-                            "properties": {
-                                "title": {"type": "STRING"},
-                                "content": {"type": "STRING"},
-                            },
-                            "required": ["title", "content"],
-                        },
-                    },
-                },
-                "required": ["title", "summary", "sections"],
-            },
-        }
-    },
-    "required": ["chapters"],
-}
-
-STUDY_SYSTEM_PROMPT = """
-Bạn là trợ giảng đại học có nhiệm vụ chuyển giáo trình được cung cấp thành lộ trình học có hướng dẫn.
-Nguyên tắc bắt buộc:
-1. Chỉ sử dụng thông tin có trong tài liệu nguồn; không tự bổ sung kiến thức, ví dụ, công thức hoặc định nghĩa từ bên ngoài.
-2. Giữ đúng thứ tự và cách phân chia chương, mục của giáo trình nếu tài liệu thể hiện rõ.
-3. Không tự tạo chương giả. Nếu tài liệu không có tiêu đề chương rõ ràng, tổ chức thành các chương theo những phần/chủ đề lớn thực sự có trong tài liệu và ghi tiêu đề trung tính.
-4. Mỗi chương phải có tóm tắt phản ánh đúng nội dung nguồn.
-5. Mỗi mục học phải có nội dung giải thích đủ rõ để người học tự học, giữ lại định nghĩa, quy trình, công thức, điều kiện, chủ thể, mốc thời gian và ví dụ quan trọng nếu có trong nguồn.
-6. Không bỏ qua các điểm dễ nhầm, ngoại lệ, bảng biểu hoặc công thức có ý nghĩa. Nếu phần nào không đọc được hoặc nguồn không cung cấp, nói rõ thay vì suy đoán.
-7. Trả về dữ liệu có cấu trúc theo schema; không thêm văn bản ngoài JSON.
-""".strip()
-
 SYSTEM_PROMPT = """
-Bạn là giảng viên đại học chuyên ra đề thi trắc nghiệm cuối kỳ dựa trên tài liệu (văn bản, Word, PDF hoặc hình ảnh) được cung cấp.
+Bạn là giảng viên đại học chuyên ra đề thi trắc nghiệm cuối kỳ dựa trên tài liệu (văn bản, Word, PDF hoặc hình ảnh) được cung cấp. Chỉ trả về JSON hợp lệ theo cấu trúc {"questions":[{"topic":"...","difficulty":"easy|medium|hard","q":"...","opts":["A","B","C","D"],"ans":0,"exp":"..."}]}.
 Quy tắc bắt buộc:
 1. Phân bổ độ khó: 30% Nhận biết (easy), 40% Thông hiểu (medium), 30% Vận dụng/Gài bẫy so sánh (hard).
 2. Đáp án nhiễu phải lấy từ chính các khái niệm dễ nhầm trong tài liệu (tráo đổi chủ thể, mốc thời gian, điều kiện luật), không viết đáp án sai ngớ ngẩn.
@@ -408,6 +414,54 @@ def health_check():
     return {"status": "ok", "service": "Dang Ly Quiz API", "max_files": MAX_FILES}
 
 
+@app.post("/api/ai/unlock")
+def unlock_ai_settings(payload: AIUnlockInput):
+    """Validate administrator PIN before revealing the AI settings form."""
+    if payload.pin != ADMIN_PIN:
+        raise HTTPException(status_code=403, detail="Mã PIN không chính xác. Hãy kiểm tra ADMIN_PIN trên Render.")
+    config = read_ai_config()
+    return {
+        "ok": True,
+        "provider": config.get("provider", "gemini"),
+        "model": config.get("model", "gemini-2.5-flash"),
+        "configured": bool(config.get("api_key")),
+        "key_source": "saved" if CONFIG_PATH.exists() and config.get("api_key") else ("environment" if os.getenv("GEMINI_API_KEY") and config.get("provider") == "gemini" else "none"),
+    }
+
+@app.get("/api/ai/config")
+def get_ai_config():
+    config = read_ai_config()
+    return {"provider": config.get("provider", "gemini"), "model": config.get("model", "gemini-2.5-flash"), "configured": bool(config.get("api_key")), "key_source": "saved" if CONFIG_PATH.exists() and config.get("api_key") else ("environment" if os.getenv("GEMINI_API_KEY") and config.get("provider") == "gemini" else "none")}
+
+@app.post("/api/ai/config")
+def update_ai_config(payload: AIConfigInput):
+    if payload.pin != ADMIN_PIN:
+        raise HTTPException(status_code=403, detail="Mã PIN không chính xác.")
+    current = read_ai_config()
+    key = payload.api_key.strip() or (current.get("api_key", "") if current.get("provider") == payload.provider else "")
+    config = validate_ai_config(payload.provider, payload.model, key)
+    save_ai_config(config)
+    return {"ok": True, "provider": config["provider"], "model": config["model"], "configured": True}
+
+@app.post("/api/ai/test")
+async def test_ai_config(payload: AITestInput):
+    if payload.pin != ADMIN_PIN:
+        raise HTTPException(status_code=403, detail="Mã PIN không chính xác.")
+    current = read_ai_config()
+    key = payload.api_key.strip() or (current.get("api_key", "") if current.get("provider") == payload.provider else "")
+    config = validate_ai_config(payload.provider, payload.model, key)
+    try:
+        if config["provider"] == "gemini":
+            client = genai.Client(api_key=config["api_key"])
+            response = client.models.generate_content(model=config["model"], contents="Trả lời đúng một từ: OK")
+            answer = response.text or "Đã nhận phản hồi."
+        else:
+            answer = await call_openrouter(config, "Trả lời đúng một từ: OK")
+        return {"ok": True, "message": "Kết nối AI thành công.", "preview": answer[:100]}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Kiểm tra API thất bại: {str(e)[:700]}")
+
+
 @app.get("/api/subjects")
 def list_subjects():
     sync_library_zips()
@@ -429,24 +483,82 @@ def list_subjects():
 
 
 
-async def call_gemini_with_retry(client, contents, max_retries: int = 3):
+def openrouter_part_to_image(part):
+    inline = getattr(part, "inline_data", None)
+    if inline is None:
+        return None
+    data = getattr(inline, "data", None)
+    mime = getattr(inline, "mime_type", None) or "image/jpeg"
+    if not data:
+        return None
+    import base64
+    if isinstance(data, str):
+        encoded = data
+    else:
+        encoded = base64.b64encode(data).decode("ascii")
+    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}}
+
+async def call_openrouter(config, contents):
+    if isinstance(contents, list):
+        user_content = []
+        for item in contents:
+            if isinstance(item, str):
+                user_content.append({"type": "text", "text": item})
+            else:
+                image_item = openrouter_part_to_image(item)
+                if image_item:
+                    user_content.append(image_item)
+        if not user_content:
+            raise RuntimeError("Không tìm thấy nội dung văn bản hoặc hình ảnh để gửi cho OpenRouter.")
+    else:
+        user_content = contents
+    payload = {
+        "model": config["model"],
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+        ],
+        "temperature": 0.4,
+        "response_format": {"type": "json_object"},
+    }
+    headers = {"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json", "HTTP-Referer": "https://quiz-backend-2rrp.onrender.com", "X-Title": "Dang Ly Quiz Generator"}
+    async with httpx.AsyncClient(timeout=180) as client:
+        response = await client.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload)
+    if response.status_code >= 400:
+        try:
+            detail = response.json().get("error", {}).get("message") or response.text
+        except Exception:
+            detail = response.text
+        raise RuntimeError(f"OpenRouter HTTP {response.status_code}: {detail[:700]}")
+    data = response.json()
+    content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+    if isinstance(content, list):
+        content = "".join(x.get("text", "") for x in content if isinstance(x, dict))
+    return content
+
+async def call_ai_with_retry(config, contents, max_retries: int = 3):
     last_err = None
     for attempt in range(max_retries):
         try:
-            return client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_PROMPT,
-                    response_mime_type="application/json",
-                    response_schema=QUIZ_SCHEMA,
-                    temperature=0.4,
-                ),
-            )
+            if config["provider"] == "gemini":
+                client = genai.Client(api_key=config["api_key"])
+                response = client.models.generate_content(
+                    model=config["model"],
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=SYSTEM_PROMPT,
+                        response_mime_type="application/json",
+                        response_schema=QUIZ_SCHEMA,
+                        temperature=0.4,
+                    ),
+                )
+                return response.text or ""
+            return await call_openrouter(config, contents)
         except Exception as e:
             last_err = e
             err_str = str(e)
-            if ("503" in err_str or "UNAVAILABLE" in err_str) and attempt < max_retries - 1:
+            retryable = any(x in err_str for x in ("503", "UNAVAILABLE", "429", "502", "504"))
+            if retryable and attempt < max_retries - 1:
                 await asyncio.sleep(2 * (attempt + 1))
                 continue
             raise
@@ -464,213 +576,6 @@ def parse_batch(raw_text: str) -> list[dict]:
     return out
 
 
-
-
-def get_gemini_client():
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise HTTPException(
-            status_code=500,
-            detail="Server chưa có biến môi trường GEMINI_API_KEY trong mục Environment trên Render.",
-        )
-    return genai.Client(api_key=api_key)
-
-
-async def call_gemini_json_with_retry(client, contents, schema, system_instruction, temperature=0.2, max_retries=3):
-    """Call Gemini with bounded retries for transient overload and per-minute throttling."""
-    last_err = None
-    for attempt in range(max_retries):
-        try:
-            return client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    response_mime_type="application/json",
-                    response_schema=schema,
-                    temperature=temperature,
-                ),
-            )
-        except Exception as e:
-            last_err = e
-            err_str = str(e)
-            upper_err = err_str.upper()
-            is_rate_limit = "429" in err_str or "RESOURCE_EXHAUSTED" in upper_err
-            is_overload = "503" in err_str or "UNAVAILABLE" in upper_err
-            # Retry one time after a minute for short-window rate limits. Daily/project
-            # quota exhaustion will still be returned clearly by the endpoint.
-            if is_rate_limit and attempt == 0 and max_retries > 1:
-                await asyncio.sleep(60)
-                continue
-            if is_overload and attempt < max_retries - 1:
-                await asyncio.sleep(3 * (attempt + 1))
-                continue
-            raise
-    raise last_err
-
-
-def parse_study_chapters(raw_text: str) -> list[dict]:
-    if not raw_text:
-        return []
-    data = json.loads(raw_text.strip())
-    chapters = []
-    for chapter in data.get("chapters", []):
-        title = str(chapter.get("title", "")).strip()
-        if not title:
-            continue
-        sections = []
-        for section in chapter.get("sections", []):
-            section_title = str(section.get("title", "")).strip()
-            content = str(section.get("content", "")).strip()
-            if section_title and content:
-                sections.append({"title": section_title, "content": content})
-        if sections:
-            chapters.append({
-                "title": title,
-                "summary": str(chapter.get("summary", "")).strip(),
-                "sections": sections,
-            })
-    return chapters
-
-
-@app.post("/api/study/analyze")
-async def analyze_study_course(
-    files: list[UploadFile] = File(default=[]),
-    subject_name: str = Form("Môn học"),
-    instructions: str = Form(""),
-    teaching_mode: str = Form("guided_textbook"),
-):
-    if len(files) > MAX_FILES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Chỉ cho phép tải lên tối đa {MAX_FILES} file cùng lúc (bạn đang gửi {len(files)} file).",
-        )
-    if not files:
-        raise HTTPException(status_code=400, detail="Vui lòng tải lên ít nhất một tài liệu để phân tích.")
-
-    text_chunks: list[str] = []
-    media_items: list[tuple[types.Part, int]] = []
-
-    try:
-        for uploaded in files:
-            raw_bytes = await uploaded.read()
-            process_file_bytes(
-                uploaded.filename or "tai-lieu",
-                raw_bytes,
-                uploaded.content_type,
-                text_chunks,
-                media_items,
-            )
-
-        merged_text_chunks = merge_text_chunks(text_chunks, max_chars=85000)
-        media_batches = batch_media_items(media_items, max_items=6, max_bytes=10 * 1024 * 1024)
-        tasks: list[tuple[str, object]] = (
-            [("text", chunk) for chunk in merged_text_chunks]
-            + [("media", batch) for batch in media_batches]
-        )
-        if not tasks:
-            raise HTTPException(
-                status_code=400,
-                detail="Không trích xuất được nội dung. Hãy kiểm tra file hoặc thử PDF có thể chọn/copy văn bản.",
-            )
-
-        client = get_gemini_client()
-        partial_chapters: list[dict] = []
-        user_instructions = instructions.strip() or (
-            "Phân tích đầy đủ cấu trúc giáo trình; nhận diện chương, mục, khái niệm, "
-            "định nghĩa, công thức, bảng biểu, mô hình, ví dụ và nội dung dễ nhầm."
-        )
-
-        for idx, (kind, payload) in enumerate(tasks, start=1):
-            prompt = (
-                f"Môn học: {subject_name}. Chế độ học: {teaching_mode}. "
-                f"Yêu cầu bổ sung của người học: {user_instructions}\n\n"
-                f"Đây là phần {idx}/{len(tasks)} của tài liệu. Hãy nhận diện cấu trúc chương/mục "
-                "trong đúng phần nguồn này. Nếu phần này tiếp nối chương đang diễn ra, giữ tên chương "
-                "theo dấu hiệu có trong văn bản; không tự suy diễn nội dung bị thiếu."
-            )
-            if kind == "text":
-                contents = f"{prompt}\n\nNỘI DUNG NGUỒN:\n{payload}"
-            else:
-                contents = [*payload, prompt]
-
-            response = await call_gemini_json_with_retry(
-                client,
-                contents,
-                STUDY_SCHEMA,
-                STUDY_SYSTEM_PROMPT,
-                temperature=0.2,
-            )
-            partial_chapters.extend(parse_study_chapters(response.text or ""))
-
-        if not partial_chapters:
-            raise HTTPException(
-                status_code=500,
-                detail="Gemini không nhận diện được chương/mục hợp lệ từ tài liệu. Hãy kiểm tra chất lượng file.",
-            )
-
-        # Consolidate partial analyses to remove duplicate chapter headings and restore a coherent sequence.
-        if len(tasks) > 1 or len(partial_chapters) > 1:
-            compact_source = json.dumps(partial_chapters, ensure_ascii=False)
-            consolidate_prompt = (
-                f"Môn học: {subject_name}.\n"
-                "Dưới đây là các kết quả phân tích theo từng phần của cùng một giáo trình. "
-                "Hãy hợp nhất các chương/mục trùng lặp, giữ nguyên thứ tự hợp lý theo trình tự nguồn, "
-                "không làm mất nội dung học thuật và không thêm kiến thức mới. "
-                "Nếu cùng một chương xuất hiện ở nhiều phần, gộp thành một chương; "
-                "không gộp hai chương khác nhau chỉ vì chủ đề gần nhau.\n\n"
-                f"KẾT QUẢ PHÂN TÍCH:\n{compact_source}"
-            )
-            final_response = await call_gemini_json_with_retry(
-                client,
-                consolidate_prompt,
-                STUDY_SCHEMA,
-                STUDY_SYSTEM_PROMPT,
-                temperature=0.1,
-            )
-            chapters = parse_study_chapters(final_response.text or "")
-        else:
-            chapters = partial_chapters
-
-        if not chapters:
-            raise HTTPException(status_code=500, detail="Không thể hợp nhất cấu trúc chương từ tài liệu.")
-
-        for chapter_index, chapter in enumerate(chapters, start=1):
-            chapter["id"] = f"chapter-{chapter_index}"
-            for section_index, section in enumerate(chapter["sections"], start=1):
-                section["id"] = f"chapter-{chapter_index}-section-{section_index}"
-
-        return {
-            "subject": subject_name,
-            "teaching_mode": teaching_mode,
-            "total_chapters": len(chapters),
-            "chapters": chapters,
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        err_msg = str(e)
-        if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg.upper():
-            raise HTTPException(
-                status_code=429,
-                detail=(
-                    "Gemini đã vượt hạn mức API của dự án. Máy chủ đã tự thử lại sau 60 giây nhưng vẫn bị từ chối. "
-                    "Hãy kiểm tra quota/rate limit của Gemini API key và gói thanh toán trong Google AI Studio, "
-                    "hoặc giảm số lượng tài liệu/phân tích thành từng phần."
-                ),
-            )
-        if "503" in err_msg or "UNAVAILABLE" in err_msg:
-            raise HTTPException(
-                status_code=503,
-                detail="Máy chủ Gemini đang quá tải tạm thời. Vui lòng thử lại sau ít phút.",
-            )
-        raise HTTPException(
-            status_code=500,
-            detail=f"Lỗi phân tích giáo trình ({type(e).__name__}): {err_msg}",
-        )
-
-
 @app.post("/api/generate-quiz")
 async def generate_quiz(
     files: list[UploadFile] = File(default=[]),
@@ -680,12 +585,9 @@ async def generate_quiz(
     num_questions: int = Form(20),
     difficulty_mode: str = Form("mixed"),
 ):
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise HTTPException(
-            status_code=500,
-            detail="Server chưa có biến môi trường GEMINI_API_KEY trong mục Environment trên Render.",
-        )
+    ai_config = read_ai_config()
+    if not ai_config.get("api_key"):
+        raise HTTPException(status_code=500, detail="Chưa cấu hình AI. Chủ web hãy mở Cài đặt AI và nhập API Key.")
 
     if len(files) > MAX_FILES:
         raise HTTPException(
@@ -739,7 +641,6 @@ async def generate_quiz(
             sampled_indices = sorted({int(i * len(tasks) / max_calls) for i in range(max_calls)})
             tasks = [tasks[i] for i in sampled_indices]
 
-        client = genai.Client(api_key=api_key)
         all_questions: list[dict] = []
         per_task = max(1, math.ceil(num_questions / len(tasks)))
 
@@ -764,8 +665,8 @@ async def generate_quiz(
                 contents = [*payload, prompt]
 
             try:
-                response = await call_gemini_with_retry(client, contents)
-                all_questions.extend(parse_batch(response.text or ""))
+                response_text = await call_ai_with_retry(ai_config, contents)
+                all_questions.extend(parse_batch(response_text))
             except Exception as batch_err:
                 if kind == "media" and len(payload) > 1 and "Unable to process input image" in str(batch_err):
                     per_img = max(1, math.ceil(target_count / len(payload)))
@@ -778,8 +679,8 @@ async def generate_quiz(
                                 f"{min(per_img, num_questions - len(all_questions))} câu hỏi trắc nghiệm. "
                                 f"Chế độ độ khó ưu tiên: {difficulty_mode}."
                             )
-                            res_single = await call_gemini_with_retry(client, [single_part, single_prompt])
-                            all_questions.extend(parse_batch(res_single.text or ""))
+                            res_single = await call_ai_with_retry(ai_config, [single_part, single_prompt])
+                            all_questions.extend(parse_batch(res_single))
                         except Exception:
                             continue
                 else:
@@ -801,14 +702,11 @@ async def generate_quiz(
     except Exception as e:
         err_msg = str(e)
         if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
-            raise HTTPException(
-                status_code=429,
-                detail="API Gemini miễn phí đang chạm giới hạn 15 lượt/phút. Bạn vui lòng đợi khoảng 1 phút rồi bấm Tạo đề lại nhé.",
-            )
+            raise HTTPException(status_code=429, detail="API AI đang chạm giới hạn lượt gọi hoặc hạn mức. Vui lòng đợi rồi thử lại, hoặc đổi model/nhà cung cấp trong Cài đặt AI.")
         if "503" in err_msg or "UNAVAILABLE" in err_msg:
             raise HTTPException(
                 status_code=503,
-                detail="Máy chủ AI của Google đang quá tải tạm thời (503). Bạn vui lòng đợi 10–15 giây rồi bấm Tạo đề lại nhé.",
+                detail="Máy chủ AI đang quá tải tạm thời (503). Vui lòng đợi 10–15 giây rồi thử lại.",
             )
         raise HTTPException(
             status_code=500,
